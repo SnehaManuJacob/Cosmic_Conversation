@@ -1,0 +1,4 @@
+/* Tailwind v4 uses a single import */
+@import "tailwindcss";
+
+html, body, #root { height: 100%; }
