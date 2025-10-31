@@ -1,537 +1,335 @@
-// src/pages/StarsPage.jsx
-import React, { useEffect, useRef, useState, useMemo } from "react";
-import { postJSON } from "../lib/api";
-
-/**
- * Canvas HR Diagram Explorer
- * - fetches /api/stars/data (plotly-like figure)
- * - draws a canvas scatter with glow, legend, hover tooltip
- * - interactive sliders for Temperature, Radius, Magnitude (no predict button)
- * - dynamic narrative + science info panels
- *
- * Drop this file in as src/pages/StarsPage.jsx (replace existing).
- */
-
-const COLOR_PALETTE = {
-  red: "#ff6b6b",
-  orange: "#ffb36b",
-  yellow: "#ffe96b",
-  white: "#e6f2ff",
-  blue: "#6bb7ff",
-  gold: "#ffd966",
-  gray: "#9aa0a6",
-};
-
-const TYPE_COLOR_MAP = {
-  // fallback mapping by cluster index / label -> color
-  0: COLOR_PALETTE.red,
-  1: COLOR_PALETTE.blue,
-  2: COLOR_PALETTE.yellow,
-  3: COLOR_PALETTE.orange,
-  // string-based spectral colors
-  "M": COLOR_PALETTE.red,
-  "K": COLOR_PALETTE.orange,
-  "G": COLOR_PALETTE.yellow,
-  "F": COLOR_PALETTE.white,
-  "A": COLOR_PALETTE.white,
-  "B": COLOR_PALETTE.blue,
-  "O": COLOR_PALETTE.blue,
-};
-
-function niceNum(n, digits = 0) {
-  if (!isFinite(n)) return "";
-  if (Math.abs(n) >= 1000) return Math.round(n).toLocaleString();
-  return n.toFixed(digits);
-}
+import React, { useState, useEffect, useRef } from "react";
 
 export default function StarsPage() {
   const canvasRef = useRef(null);
-  const wrapperRef = useRef(null);
-  const tooltipRef = useRef(null);
-
-  const [fig, setFig] = useState(null);
-  const [points, setPoints] = useState([]); // {x:temp, y:logL, color, text, rawIndex}
-  const [bounds, setBounds] = useState(null); // {minT,maxT,minL,maxL}
   const [temp, setTemp] = useState(5800);
   const [radius, setRadius] = useState(1.0);
-  const [mag, setMag] = useState(4.83);
-  const [hovered, setHovered] = useState(null);
-  const [sun, setSun] = useState({ temp: 5778, logL: 0.0 });
-  const [showLegend, setShowLegend] = useState(true);
+  const [prediction, setPrediction] = useState(null);
+  const [fig, setFig] = useState(null);
 
-  // fetch server figure
+  // --- Fetch HR data (Plotly-like figure) ---
   useEffect(() => {
     fetch("/api/stars/data")
       .then((r) => r.json())
-      .then((d) => {
-        setFig(d.figure || d);
-      })
+      .then((d) => setFig(d.figure || d))
       .catch(() => setFig(null));
   }, []);
 
-  // Build points from plotly-like figure
-  useEffect(() => {
-    if (!fig || !fig.data) {
-      setPoints([]);
-      setBounds(null);
-      return;
-    }
+  // ---- tiny helpers for spectral mapping (visual only, UI unchanged) ----
+  const spectralDefs = [
+    { type: "O", tMin: 30000, tMax: 60000, color: "#99ccff", example: "Blue supergiants", lifespan: "≈ 1–10 Myr" },
+    { type: "B", tMin: 10000, tMax: 30000, color: "#b3ccff", example: "Rigel", lifespan: "≈ 10–100 Myr" },
+    { type: "A", tMin: 7500,  tMax: 10000, color: "#cce6ff", example: "Sirius A", lifespan: "≈ 0.5–2 Gyr" },
+    { type: "F", tMin: 6000,  tMax: 7500,  color: "#ffffcc", example: "Procyon A", lifespan: "≈ 2–4 Gyr" },
+    { type: "G", tMin: 5200,  tMax: 6000,  color: "#fff5b8", example: "The Sun", lifespan: "≈ 10 Gyr" },
+    { type: "K", tMin: 3700,  tMax: 5200,  color: "#ffdd99", example: "Alpha Centauri B", lifespan: "≈ 20–30 Gyr" },
+    { type: "M", tMin: 1000,  tMax: 3700,  color: "#ff9999", example: "Proxima Centauri", lifespan: "≈ 100s Gyr–Tyr" },
+  ];
 
-    const combined = [];
-    let minT = Infinity, maxT = -Infinity, minL = Infinity, maxL = -Infinity;
+  function spectralFromTemp(T) {
+    return spectralDefs.find(d => T >= d.tMin && T < d.tMax) || spectralDefs[spectralDefs.length - 1];
+  }
 
-    fig.data.forEach((trace, tIndex) => {
-      // trace.x, trace.y arrays expected
-      const xs = trace.x || [];
-      const ys = trace.y || [];
-      const texts = trace.text || [];
-      // marker color may be scalar (string) or array
-      const marker = trace.marker || {};
-      const mcolor = marker.color;
-      // If color is numeric array, generate colors from mapping or palette
-      for (let i = 0; i < Math.min(xs.length, ys.length); i++) {
-        const rawX = Number(xs[i]);
-        const rawY = Number(ys[i]);
-        if (!isFinite(rawX) || !isFinite(rawY)) continue;
-
-        // determine color:
-        let color = COLOR_PALETTE.gray;
-        // 1) if trace has a named type in trace.name
-        if (trace.name && typeof trace.name === "string") {
-          // map known words to a palette
-          const n = trace.name.toLowerCase();
-          if (n.includes("red") || n.includes("m")) color = TYPE_COLOR_MAP["M"];
-          else if (n.includes("orange") || n.includes("k")) color = TYPE_COLOR_MAP["K"];
-          else if (n.includes("yellow") || n.includes("g")) color = TYPE_COLOR_MAP["G"];
-          else if (n.includes("white") || n.includes("a") || n.includes("f")) color = TYPE_COLOR_MAP["A"];
-          else if (n.includes("blue") || n.includes("b") || n.includes("o")) color = TYPE_COLOR_MAP["B"];
-          else color = TYPE_COLOR_MAP[tIndex] || COLOR_PALETTE.gray;
-        }
-        // 2) else if marker.color is a scalar string
-        if (typeof mcolor === "string") {
-          color = mcolor;
-        }
-        // 3) else if marker.color is array-like, use element
-        if (Array.isArray(mcolor) && mcolor.length > i) {
-          const v = mcolor[i];
-          // if numeric cluster -> map via TYPE_COLOR_MAP
-          if (typeof v === "number" && TYPE_COLOR_MAP.hasOwnProperty(v)) color = TYPE_COLOR_MAP[v];
-          else if (typeof v === "string") color = v;
-        }
-
-        combined.push({
-          x: rawX,
-          y: rawY,
-          color,
-          text: texts && texts[i] ? texts[i] : null,
-          traceName: trace.name || `trace ${tIndex}`,
-          traceIndex: tIndex,
-        });
-
-        if (rawX < minT) minT = rawX;
-        if (rawX > maxT) maxT = rawX;
-        if (rawY < minL) minL = rawY;
-        if (rawY > maxL) maxL = rawY;
-      }
-    });
-
-    // if empty, try small mock
-    if (combined.length === 0) {
-      setPoints([]);
-      setBounds({ minT: 2500, maxT: 35000, minL: -5, maxL: 6 });
-      return;
-    }
-
-    setPoints(combined);
-    setBounds({ minT, maxT, minL, maxL });
-  }, [fig]);
-
-  // responsive canvas redraw
-  useEffect(() => {
-    function draw() {
-      const canvas = canvasRef.current;
-      const wrap = wrapperRef.current;
-      const tt = tooltipRef.current;
-      if (!canvas || !wrap || !bounds) return;
-      const dpr = window.devicePixelRatio || 1;
-      const { width: clientW } = wrap.getBoundingClientRect();
-      const width = Math.max(380, Math.floor(clientW * 0.62)); // right-hand plot area
-      const height = Math.max(420, Math.floor(clientW * 0.62 * 0.65));
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      // clear
-      ctx.clearRect(0, 0, width, height);
-
-      // padding
-      const pad = { l: 60, r: 20, t: 30, b: 46 };
-      const plotW = width - pad.l - pad.r;
-      const plotH = height - pad.t - pad.b;
-
-      // scales (x is temperature but we want reversed hot->cool left->right)
-      const minT = bounds.minT;
-      const maxT = bounds.maxT;
-      const minL = bounds.minL;
-      const maxL = bounds.maxL;
-
-      const xScale = (val) => {
-        // reverse: high T -> left
-        const tnorm = (val - minT) / (maxT - minT || 1);
-        return pad.l + (1 - tnorm) * plotW;
-      };
-      const yScale = (val) => {
-        const ynorm = (val - minL) / (maxL - minL || 1);
-        return pad.t + (1 - ynorm) * plotH;
-      };
-
-      // draw grid lines
-      ctx.strokeStyle = "rgba(255,255,255,0.05)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      // horizontal ticks
-      for (let i = 0; i <= 6; i++) {
-        const y = pad.t + (i / 6) * plotH;
-        ctx.moveTo(pad.l, y);
-        ctx.lineTo(width - pad.r, y);
-      }
-      // vertical ticks
-      for (let i = 0; i <= 6; i++) {
-        const x = pad.l + (i / 6) * plotW;
-        ctx.moveTo(x, pad.t);
-        ctx.lineTo(x, height - pad.b);
-      }
-      ctx.stroke();
-
-      // axes labels
-      ctx.fillStyle = "#bfc7d1";
-      ctx.font = "13px Inter, system-ui, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("Temperature (K — hot → cool)", pad.l + plotW / 2, height - 14);
-      // y-axis label rotated
-      ctx.save();
-      ctx.translate(16, pad.t + plotH / 2);
-      ctx.rotate(-Math.PI / 2);
-      ctx.textAlign = "center";
-      ctx.fillText("log\u2091(L / L\u2609)", 0, 0);
-      ctx.restore();
-
-      // draw each point (with glow)
-      points.forEach((p) => {
-        const cx = xScale(p.x);
-        const cy = yScale(p.y);
-        // glow
-        ctx.save();
-        ctx.beginPath();
-        ctx.fillStyle = p.color || COLOR_PALETTE.gray;
-        // soft glow
-        ctx.shadowColor = p.color || COLOR_PALETTE.gray;
-        ctx.shadowBlur = 6;
-        ctx.globalAlpha = 0.9;
-        ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      });
-
-      // draw sun marker
-      const sunX = xScale(sun.temp);
-      const sunY = yScale(sun.logL);
-      ctx.beginPath();
-      ctx.fillStyle = COLOR_PALETTE.gold;
-      ctx.arc(sunX, sunY, 6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = "#fff";
-      ctx.font = "12px Inter, system-ui, sans-serif";
-      ctx.textAlign = "left";
-      ctx.fillText("☀️ Sun", sunX + 8, sunY + 4);
-
-      // if user selection point (temp,radius) overlay predicted
-      const userLogL = Math.log10((radius ** 2) * ((temp / 5778.0) ** 4));
-      const userX = xScale(temp);
-      const userY = yScale(userLogL);
-      ctx.beginPath();
-      ctx.fillStyle = "rgba(255,215,0,1)";
-      ctx.shadowColor = "rgba(255,215,0,0.7)";
-      ctx.shadowBlur = 12;
-      ctx.arc(userX, userY, 8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = "#000";
-      ctx.font = "11px Inter, system-ui, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("You", userX, userY + 3);
-
-      // annotations (Main sequence band guide lines)
-      // simple text marks
-      ctx.fillStyle = "rgba(255,255,255,0.6)";
-      ctx.font = "12px Inter, system-ui, sans-serif";
-      ctx.textAlign = "left";
-      ctx.fillText("Main Sequence", pad.l + 6, pad.t + plotH * 0.65);
-      ctx.fillText("Giants", pad.l + 6, pad.t + plotH * 0.28);
-      ctx.fillText("White Dwarfs", pad.l + plotW * 0.7, pad.t + plotH * 0.95);
-
-      // legend
-      if (showLegend) {
-        const legendX = width - pad.r - 120;
-        let ley = pad.t + 6;
-        const legendItems = [
-          { label: "Red / M", color: TYPE_COLOR_MAP["M"] || COLOR_PALETTE.red },
-          { label: "Orange / K", color: TYPE_COLOR_MAP["K"] || COLOR_PALETTE.orange },
-          { label: "Yellow / G (Sun)", color: TYPE_COLOR_MAP["G"] || COLOR_PALETTE.yellow },
-          { label: "White / A-F", color: TYPE_COLOR_MAP["A"] || COLOR_PALETTE.white },
-          { label: "Blue / O-B", color: TYPE_COLOR_MAP["B"] || COLOR_PALETTE.blue },
-        ];
-        legendItems.forEach((it) => {
-          ctx.fillStyle = it.color;
-          ctx.beginPath();
-          ctx.arc(legendX, ley + 6, 6, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = "#cbd5e1";
-          ctx.font = "12px Inter, system-ui, sans-serif";
-          ctx.textAlign = "left";
-          ctx.fillText(it.label, legendX + 14, ley + 10);
-          ley += 24;
-        });
-      }
-
-      // store scales for mouse interactions
-      canvasRef.current._scales = { xScale, yScale, pad, width, height, points };
-    }
-
-    // redraw now
-    draw();
-
-    // redraw on resize
-    const ro = new ResizeObserver(() => draw());
-    if (wrapperRef.current) ro.observe(wrapperRef.current);
-    return () => ro.disconnect();
-  }, [points, bounds, temp, radius, mag, sun, showLegend]);
-
-  // mouse move handler for tooltip & hover
+  // --- Draw HR Diagram on canvas from fig.data ---
   useEffect(() => {
     const canvas = canvasRef.current;
-    const tooltip = tooltipRef.current;
-    if (!canvas) return;
-    function onMove(e) {
-      const rc = canvas.getBoundingClientRect();
-      const mx = e.clientX - rc.left;
-      const my = e.clientY - rc.top;
-      const scales = canvas._scales;
-      if (!scales) return;
-      const { xScale, yScale, pad, width, height, points: pts } = scales;
-      // find nearest point within threshold
-      let nearest = null;
-      let distMin = 14; // px threshold
-      for (let p of pts) {
-        const px = xScale(p.x);
-        const py = yScale(p.y);
-        const dx = px - mx;
-        const dy = py - my;
-        const d = Math.sqrt(dx * dx + dy * dy);
-        if (d < distMin) {
-          distMin = d;
-          nearest = { p, px, py };
-        }
-      }
-      if (nearest) {
-        const { p, px, py } = nearest;
-        // show tooltip
-        tooltip.style.display = "block";
-        tooltip.style.left = Math.min(rc.width - 220, mx + 16) + "px";
-        tooltip.style.top = Math.max(6, my + 6) + "px";
-        tooltip.innerHTML = `<div style="font-weight:600">${p.traceName || "Star"}</div>
-          <div style="font-size:12px;color:#cbd5e1;">T: ${niceNum(p.x,0)} K</div>
-          <div style="font-size:12px;color:#cbd5e1;">logL: ${niceNum(p.y,3)}</div>
-          ${p.text ? `<div style="font-size:12px;color:#9aa0a6;margin-top:4px">${p.text}</div>` : ""}`;
-        setHovered(p);
-      } else {
-        tooltip.style.display = "none";
-        setHovered(null);
-      }
-    }
-    function onLeave() {
-      tooltip.style.display = "none";
-      setHovered(null);
-    }
-    canvas.addEventListener("mousemove", onMove);
-    canvas.addEventListener("mouseleave", onLeave);
-    return () => {
-      canvas.removeEventListener("mousemove", onMove);
-      canvas.removeEventListener("mouseleave", onLeave);
-    };
-  }, [points, bounds]);
+    if (!canvas || !fig || !Array.isArray(fig.data)) return;
 
-  // dynamic explanatory text (why it matters)
-  const explanation = useMemo(() => {
-    const lines = [];
-    // main relationships
-    lines.push("Key relationships:");
-    lines.push("• Temperature (x-axis) correlates with color and spectral class (hotter → bluer).");
-    lines.push("• Luminosity (y-axis) is total power output; scale shown as log₁₀(L/L☉).");
-    lines.push("• Luminosity ∝ R² T⁴ (Stefan–Boltzmann) — radius & temperature both matter.");
-    lines.push("");
-    lines.push("How to use this explorer:");
-    lines.push("• Move Temperature and Radius to see where 'your star' would sit.");
-    lines.push("• Hover points to inspect catalog stars (Teff & logL).");
-    lines.push("• The Sun is shown as a gold marker — use it as a reference point.");
-    return lines.join("\n");
-  }, []);
+    // collect points & bounds
+    const pts = [];
+    let minT = Infinity, maxT = -Infinity, minY = Infinity, maxY = -Infinity;
+
+    for (const trace of fig.data) {
+      const xs = trace.x || [];
+      const ys = trace.y || [];
+      const n = Math.min(xs.length, ys.length);
+      for (let i = 0; i < n; i++) {
+        const x = Number(xs[i]);     // temperature (K)
+        const y = Number(ys[i]);     // log10(L/L☉) or luminosity-like axis
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        minT = Math.min(minT, x);
+        maxT = Math.max(maxT, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+        pts.push({ x, y });
+      }
+    }
+    if (!pts.length) return;
+
+    const ctx = canvas.getContext("2d");
+    const dpr = window.devicePixelRatio || 1;
+    const width = canvas.clientWidth || 800;
+    const height = canvas.clientHeight || 480;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const pad = { l: 60, r: 20, t: 30, b: 46 };
+    const plotW = width - pad.l - pad.r;
+    const plotH = height - pad.t - pad.b;
+
+    // axes: temperature decreases to the right in HR diagrams → invert x
+    const xScale = (T) => pad.l + (1 - (T - minT) / (maxT - minT)) * plotW;
+    const yScale = (Y) => pad.t + (1 - (Y - minY) / (maxY - minY)) * plotH;
+
+    // grid
+    ctx.strokeStyle = "rgba(255,255,255,0.06)";
+    ctx.beginPath();
+    for (let i = 0; i <= 6; i++) {
+      const y = pad.t + (i / 6) * plotH;
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(width - pad.r, y);
+    }
+    ctx.stroke();
+
+    // points
+    ctx.fillStyle = "rgba(200,200,255,0.6)";
+    for (const p of pts) {
+      const cx = xScale(p.x);
+      const cy = yScale(p.y);
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Sun marker (T≈5778, logL≈0 if y is log10 L)
+    const sunX = xScale(5778);
+    const sunY = yScale(0);
+    ctx.fillStyle = "#FFD700";
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ddd";
+    ctx.font = "12px system-ui, -apple-system, Segoe UI, Roboto";
+    ctx.fillText("Sun", sunX + 8, sunY + 4);
+
+    // Your star marker (use physics relation for log luminosity)
+    const logL = Math.log10(Math.pow(radius, 2) * Math.pow(temp / 5778, 4));
+    const ux = xScale(temp);
+    const uy = yScale(logL);
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(ux, uy, 7, 0, Math.PI * 2);
+    ctx.fill();
+  }, [fig, temp, radius]);
+
+  // --- Predict (maps backend → your UI fields) ---
+  const handlePredict = async () => {
+    try {
+      const res = await fetch("/api/stars/predict", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ temperature: Number(temp), radius: Number(radius) }),
+      });
+      const raw = await res.json();
+
+      // Backend contract: predicted_star_type, estimated_log_luminosity, model_score, note
+      const spec = spectralFromTemp(Number(temp));
+
+      // helper: map backend string to spectral letter
+      function pickLetterFromBackend(s) {
+        if (!s) return null;
+        const up = s.toUpperCase();
+        if (up.startsWith("O")) return "O";
+        if (up.startsWith("B") || up.includes("B/A")) return "B";
+        if (up.startsWith("A")) return "A";
+        if (up.startsWith("F")) return "F";
+        if (up.startsWith("G")) return "G";
+        if (up.startsWith("K")) return "K";
+        if (up.startsWith("M")) return "M";
+        return null;
+      }
+
+      const backendTypeStr = (raw?.predicted_star_type || "").toString();
+      const letterFromBackend = pickLetterFromBackend(backendTypeStr);
+
+      // prefer backend type when available, else temp-based
+      const finalLetter = letterFromBackend || spec.type;
+      const finalSpec = spectralDefs.find((d) => d.type === finalLetter) || spec;
+
+      setPrediction({
+        type: finalLetter,
+        color: finalSpec.color,
+        desc: [
+          backendTypeStr ? backendTypeStr + "." : "",
+          raw?.model_score != null ? `Model score: ${raw.model_score}` : "",
+          raw?.note ? raw.note : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        temp: `${finalSpec.tMin.toLocaleString()}–${finalSpec.tMax.toLocaleString()} K`,
+        luminosity:
+          raw?.estimated_log_luminosity != null
+            ? Number(raw.estimated_log_luminosity).toFixed(2)
+            : "—",
+        example: finalSpec.example,
+        lifespan: finalSpec.lifespan,
+        _raw: raw,
+      });
+    } catch (e) {
+      setPrediction({ error: "Prediction unavailable (backend not connected)." });
+    }
+  };
+
+  const relLum = Math.pow(radius, 2) * Math.pow(temp / 5778, 4);
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-[#04040a] via-[#060610] to-[#09091a] text-neutral-100 p-6">
-      <div className="max-w-7xl mx-auto grid lg:grid-cols-3 gap-6">
-        {/* Left controls + narrative */}
-        <div className="lg:col-span-1 space-y-4 sticky top-6 self-start">
-          <div className="bg-neutral-900/60 p-5 rounded-2xl border border-neutral-800">
-            <h1 className="text-2xl font-bold">🌟 The Light We See</h1>
-            <p className="text-neutral-400 text-sm mt-2">
-              Explore the Hertzsprung–Russell diagram — temperature vs luminosity. Move the sliders to place a hypothetical
-              star and learn what its color, brightness and life stage imply.
+    <div className="min-h-screen bg-gradient-to-b from-[#050510] to-[#09091a] text-neutral-100 p-6">
+      <div className="max-w-6xl mx-auto grid lg:grid-cols-3 gap-6">
+        {/* Controls */}
+        <div className="space-y-6">
+          <div className="bg-neutral-900/80 p-6 rounded-2xl border border-white/10 ring-1 ring-white/10 shadow-[0_0_30px_rgba(255,255,255,0.12)]">
+            <h1 className="text-3xl font-bold bg-gradient-to-r from-yellow-400 via-pink-500 to-purple-500 bg-clip-text text-transparent">
+               The Light We See
+            </h1>
+            <p className="text-sm text-neutral-300 mt-3 leading-relaxed">
+              Each dot marks a star in our galaxy.<br/>
+Change the temperature and radius to set your star’s identity, comparing it with the Sun and discovering the class it belongs to.
             </p>
           </div>
 
-          <div className="bg-neutral-900/60 p-5 rounded-2xl border border-neutral-800">
-            <h2 className="font-semibold text-lg">Interactive controls</h2>
+          <div className="bg-neutral-900/80 p-6 rounded-2xl border border-white/10 ring-1 ring-white/10 shadow-[0_0_30px_rgba(255,255,255,0.12)]">
+            <h2 className="font-semibold text-lg mb-3">Adjust Your Star</h2>
 
-            <label className="block mt-3 text-sm text-neutral-300">Temperature (K)</label>
+            <label className="block text-sm">Temperature (K)</label>
             <input
               type="range"
               min="2000"
               max="40000"
-              step="50"
               value={temp}
               onChange={(e) => setTemp(Number(e.target.value))}
               className="w-full mt-2"
             />
-            <div className="text-xs text-neutral-400 mt-1">Current: {Math.round(temp)} K</div>
+            <p className="text-xs text-neutral-400">{temp.toFixed(0)} K</p>
 
-            <label className="block mt-3 text-sm text-neutral-300">Radius (R☉)</label>
+            <label className="block text-sm mt-4">Radius (R☉)</label>
             <input
               type="range"
               min="0.1"
               max="30"
-              step="0.01"
+              step="0.1"
               value={radius}
               onChange={(e) => setRadius(Number(e.target.value))}
               className="w-full mt-2"
             />
-            <div className="text-xs text-neutral-400 mt-1">Current: {radius} R☉</div>
+            <p className="text-xs text-neutral-400">{radius.toFixed(1)} × Sun’s radius</p>
 
-            <label className="block mt-3 text-sm text-neutral-300">Absolute Magnitude (Mv)</label>
-            <input
-              type="range"
-              min="-10"
-              max="20"
-              step="0.01"
-              value={mag}
-              onChange={(e) => setMag(Number(e.target.value))}
-              className="w-full mt-2"
-            />
-            <div className="text-xs text-neutral-400 mt-1">Current: {mag} (Mv)</div>
+            <button
+              onClick={handlePredict}
+              className="mt-4 w-full bg-indigo-600 hover:bg-indigo-500 px-3 py-2 rounded-md font-semibold"
+            >
+              🔮 Predict Star Type
+            </button>
+          </div>
 
-            <div className="mt-4 text-sm">
-              <button
-                onClick={() => {
-                  // center to sun
-                  setTemp(5778);
-                  setRadius(1);
-                  setMag(4.83);
-                }}
-                className="bg-indigo-600 px-3 py-2 rounded-md text-sm"
-              >
-                Reset to Sun
-              </button>
-              <label className="ml-3 text-sm text-neutral-400"><input type="checkbox" checked={showLegend} onChange={(e)=>setShowLegend(e.target.checked)} className="mr-2" />Legend</label>
+          {prediction && (
+            <div className="bg-neutral-900/80 p-6 rounded-2xl border border-white/10 ring-1 ring-white/10 shadow-[0_0_30px_rgba(255,255,255,0.12)]">
+              {prediction.error ? (
+                <p className="text-red-400">{prediction.error}</p>
+              ) : (
+                <>
+                  <div className="flex items-center gap-4 mb-3">
+                    <div
+                      style={{
+                        backgroundColor: prediction.color,
+                        width: 35,
+                        height: 35,
+                        borderRadius: "50%",
+                        boxShadow: `0 0 40px ${prediction.color}`,
+                      }}
+                    ></div>
+                    <h3 className="text-xl font-semibold">
+                      {prediction.type}-Type Star
+                    </h3>
+                  </div>
+
+                  <p className="text-sm text-neutral-300 leading-relaxed">
+                    {prediction.desc}
+                  </p>
+
+                  <div className="text-xs text-neutral-400 mt-3 space-y-1">
+                    <p>🌡️ Temperature Range: {prediction.temp}</p>
+                    <p>💡 Luminosity (log₁₀ L/L☉): {prediction.luminosity}</p>
+                    <p>🪐 Example: {prediction.example}</p>
+                    <p>⌛ Lifespan: {prediction.lifespan}</p>
+                    <p>☀️ Relative Brightness: {relLum.toFixed(2)}× the Sun</p>
+                  </div>
+
+                  {/* Spectral bar */}
+                  <div className="mt-4">
+                    <div className="flex justify-between mb-2 text-xs text-neutral-400">
+                      {["O", "B", "A", "F", "G", "K", "M"].map((t) => (
+                        <span
+                          key={t}
+                          className={`${
+                            prediction.type === t
+                              ? "text-white font-bold"
+                              : "opacity-50"
+                          }`}
+                        >
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex justify-between">
+                      {["#99ccff", "#b3ccff", "#cce6ff", "#ffffcc", "#fff5b8", "#ffdd99", "#ff9999"].map(
+                        (c, i) => (
+                          <div
+                            key={i}
+                            style={{
+                              width: "13%",
+                              height: 8,
+                              background: c,
+                              boxShadow:
+                                prediction.color === c
+                                  ? `0 0 15px ${c}`
+                                  : "none",
+                            }}
+                          ></div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
-          </div>
-
-          <div className="bg-neutral-900/60 p-5 rounded-2xl border border-neutral-800 text-sm leading-relaxed">
-            <h3 className="font-semibold">What you're seeing</h3>
-            <p className="text-neutral-300 mt-2">
-              The vertical axis shows <strong>log luminosity</strong> relative to the Sun. The horizontal axis shows
-              temperature (hot → cool). Most stars lie along the <strong>main sequence</strong> — that diagonal band.
-            </p>
-
-            <pre className="bg-transparent mt-3 text-xs text-neutral-400 whitespace-pre-wrap">{explanation}</pre>
-          </div>
-
-          <div className="bg-neutral-900/60 p-5 rounded-2xl border border-neutral-800">
-            <h3 className="font-semibold">Quick science (human story)</h3>
-            <ul className="text-sm text-neutral-300 mt-2 space-y-2">
-              <li><strong>Stars forge elements:</strong> heavy atoms are made inside stars; their deaths scatter the ingredients of life.</li>
-              <li><strong>Habitable zones:</strong> luminosity tells us where liquid water could exist around a star.</li>
-              <li><strong>Stellar ages:</strong> position on HR → age estimate (young, middle-aged, dying).</li>
-            </ul>
-          </div>
+          )}
         </div>
 
-        {/* Right plot area (canvas) - span 2 columns */}
-        <div ref={wrapperRef} className="lg:col-span-2 bg-neutral-900/10 rounded-2xl p-6 border border-neutral-800">
-          <div className="flex items-start justify-between">
-            <div>
-              <h2 className="text-lg font-semibold">Hertzsprung–Russell Diagram</h2>
-              <p className="text-neutral-400 text-sm">Temperature vs luminosity — hover points to inspect catalog stars.</p>
-            </div>
-            <div className="text-sm text-neutral-400">
-              <div>Sun: {sun.temp} K • logL {sun.logL}</div>
-              <div>Your star: T {Math.round(temp)} K • R {radius} R☉ • logL {Math.round(Math.log10((radius ** 2) * ((temp / 5778) ** 4))*1000)/1000}</div>
-            </div>
-          </div>
-
-          <div style={{ position: "relative", marginTop: 12 }}>
-            <canvas ref={canvasRef} style={{ width: "100%", height: 520, borderRadius: 6 }} />
-            <div
-              ref={tooltipRef}
-              style={{
-                display: "none",
-                position: "absolute",
-                pointerEvents: "none",
-                background: "rgba(10,12,20,0.95)",
-                padding: 10,
-                borderRadius: 6,
-                border: "1px solid rgba(255,255,255,0.06)",
-                color: "#e6eef7",
-                fontSize: 12,
-                maxWidth: 220,
-                zIndex: 20,
-              }}
-            />
-          </div>
-
-          {/* star preview below */}
-          <div className="mt-4 grid grid-cols-3 gap-4">
-            <div className="col-span-1 bg-neutral-900/60 p-4 rounded-lg border border-neutral-800">
-              <h4 className="font-semibold">Star preview</h4>
-              <div className="mt-3 h-28 flex items-center justify-center">
-                {/* simple CSS star preview */}
-                <div style={{
-                  width: Math.min(140, Math.max(30, Math.pow((radius**2)*((temp/5778)**4), 0.25)*32)),
-                  height: Math.min(140, Math.max(30, Math.pow((radius**2)*((temp/5778)**4), 0.25)*32)),
-                  borderRadius: "50%",
-                  background: (temp>10000?COLOR_PALETTE.blue:temp>6000?COLOR_PALETTE.yellow:temp>4000?COLOR_PALETTE.orange:COLOR_PALETTE.red),
-                  boxShadow: "0 0 30px rgba(255,255,255,0.06), 0 0 60px rgba(255,215,0,0.08)",
-                  display: "inline-block",
-                }} />
-              </div>
-              <div className="text-xs text-neutral-400 mt-2">
-                Color is driven by temperature; size and brightness by radius.
-              </div>
-            </div>
-
-            <div className="col-span-2 bg-neutral-900/60 p-4 rounded-lg border border-neutral-800">
-              <h4 className="font-semibold">Interpretation</h4>
-              <p className="text-neutral-300 text-sm mt-2">
-                Move the sliders and watch how the star's position changes on the HR diagram.
-                If you increase temperature while keeping radius small, you'll move left and up (hotter and brighter per area).
-                Increasing radius at fixed temperature moves you up (bigger surface area → more total light).
-                The HR diagram condenses these relationships into a visual map astronomers use to classify and date stars.
-              </p>
-            </div>
-          </div>
+        {/* HR Diagram */}
+        <div className="lg:col-span-2 bg-gradient-to-b from-[#0a0a1a]/90 to-[#060616]/90 p-6 rounded-2xl border border-white/10 ring-1 ring-white/10 shadow-[0_0_40px_rgba(255,255,255,0.12)]">
+          <h2 className="text-lg font-semibold mb-2">
+            Hertzsprung–Russell Diagram
+          </h2>
+          <p className="text-neutral-400 text-sm mb-4">
+            The HR diagram plots stars by temperature and brightness. It helps
+            astronomers see how stars evolve — from blue giants to red dwarfs.
+          </p>
+          <canvas
+            ref={canvasRef}
+            style={{ width: "100%", height: 480, borderRadius: 6 }}
+          />
+          <p className="text-xs text-neutral-500 mt-3">
+            Hotter → left; Cooler → right | Brighter → top; Dimmer → bottom
+          </p>
         </div>
       </div>
+      <div className="mt-12 bg-neutral-900/60 border border-neutral-800 rounded-2xl p-6 text-center hover:bg-neutral-900/80 transition">
+  <h2 className="text-lg font-medium text-neutral-200 mb-2">
+    Up next: <span className="text-sky-400">The Waves We Hear</span>
+  </h2>
+  <p className="text-sm text-neutral-400 mb-4 max-w-2xl mx-auto">
+    Move beyond starlight — into ripples in spacetime where gravity itself becomes sound.
+  </p>
+  <a
+    href="/waves"
+    className="inline-block text-sm px-4 py-1.5 border border-sky-500/50 rounded-lg text-sky-300 hover:bg-sky-500/10 transition"
+  >
+    Continue →
+  </a>
+</div>
+
     </div>
   );
 }

@@ -1,26 +1,68 @@
+# app/src/routers/stars.py
 from pydantic import BaseModel
-from typing import Optional
-from app.src.figures import stars_hr_figure
-from app.src.model_registry import try_load
-import numpy as np
+from typing import Optional, List
 from fastapi import APIRouter
+import numpy as np
+
+from app.src.figures import stars_hr_figure
 from app.src.tables import read_table_preview
+from app.src.model_registry import try_load
+
 router = APIRouter(prefix="/api/stars", tags=["stars"])
+
 
 # -------------------------- Schema for prediction --------------------------
 class StarsPredictRequest(BaseModel):
-    temperature: float
-    radius: float
-    magnitude: Optional[float] = None
+    # canonical 3 inputs used by the UI
+    temperature: float         # K
+    radius: float              # R☉
+    magnitude: Optional[float] = None  # abs mag (optional)
+
+    # optional extra raw features in case your trained model expects >3 inputs
+    extras: Optional[List[float]] = None
+
+
+# -------------------------- helpers ----------------------------------------
+def _infer_expected_dim(*objs, default_dim=3) -> int:
+    """Return the first available n_features_in_ among provided sklearn objs."""
+    for o in objs:
+        n = getattr(o, "n_features_in_", None)
+        if n is not None:
+            return int(n)
+    return default_dim
+
+
+def _build_row(t: float, r: float, mag: float, extras: Optional[List[float]], target_dim: int, scaler) -> np.ndarray:
+    """
+    Construct a single input row of length target_dim:
+      [temperature, radius, magnitude, (extras... or means/zeros)]
+    If target_dim <= 3, we truncate. If >3, we append extras, then pad with
+    scaler.mean_ (if length matches) or zeros.
+    """
+    base = [t, r, mag]
+    if target_dim <= 3:
+        return np.array(base[:target_dim], dtype=float).reshape(1, -1)
+
+    need = target_dim - 3
+    pad: List[float] = []
+
+    if extras and len(extras) > 0:
+        pad = list(extras[:need])
+
+    if len(pad) < need:
+        remain = need - len(pad)
+        if getattr(scaler, "mean_", None) is not None and len(scaler.mean_) == target_dim:
+            pad += list(scaler.mean_[3:3 + remain])
+        else:
+            pad += [0.0] * remain
+
+    return np.array(base + pad, dtype=float).reshape(1, -1)
 
 
 # -------------------------- Data visualization -----------------------------
 @router.get("/data")
 def stars_data():
-    """
-    Returns the Hertzsprung–Russell diagram (HR plot).
-    The figure is already JSON-encoded via Plotly (safe for FastAPI).
-    """
+    """Return the Hertzsprung–Russell diagram (Plotly JSON)."""
     return {"ok": True, "figure": stars_hr_figure()}
 
 
@@ -28,75 +70,123 @@ def stars_data():
 @router.post("/predict")
 def predict_star(req: StarsPredictRequest):
     """
-    Optional artifacts:
+    Uses trained artifacts if available:
+      - stars_scaler.joblib  (optional StandardScaler/Pipeline step)
       - stars_model.joblib   (classifier or regressor)
-      - stars_scaler.joblib  (optional)
-    Fall back to Stefan–Boltzmann estimate + heuristic spectral class.
+    If the trained stack expects >3 features, we pad missing ones with the
+    scaler mean (neutral post-scaling). You can also send `extras: [...]`.
+    Falls back to Stefan–Boltzmann luminosity + heuristic class if needed.
     """
     model = try_load("stars_model.joblib")
     scaler = try_load("stars_scaler.joblib")
 
-    feats = np.array([[req.temperature, req.radius, req.magnitude if req.magnitude is not None else 0.0]])
+    notes: list[str] = []
 
-    note_parts = []
+    # — figure out how wide the model pipeline expects
+    expected_dim = _infer_expected_dim(model, scaler, default_dim=3)
 
+    # magnitude default if not provided
+    mag = req.magnitude if req.magnitude is not None else 4.83
+
+    # raw (pre-scale) vector
+    raw = _build_row(req.temperature, req.radius, float(mag), req.extras, expected_dim, scaler)
+
+    X = raw
     if scaler is not None:
         try:
-            feats_scaled = scaler.transform(feats)
+            X = scaler.transform(raw)
+            notes.append("Used scaler")
         except Exception as e:
-            feats_scaled = feats
-            note_parts.append(f"Scaler failed; raw inputs used ({e})")
+            notes.append(f"Scaler.transform failed: {e}")
+            X = raw
     else:
-        feats_scaled = feats
-        note_parts.append("Scaler missing; raw inputs used")
+        notes.append("No scaler (raw features)")
 
-    predicted_class = None
-    predicted_score = None
-    predicted_log_l = None
+    predicted_class: Optional[str] = None
+    predicted_score: Optional[float] = None
+    predicted_log_l: Optional[float] = None
 
     if model is not None:
         try:
-            if hasattr(model, "predict_proba"):
-                predicted_score = float(model.predict_proba(feats_scaled)[0, 1])
-            pred = model.predict(feats_scaled)[0]
-            if isinstance(pred, (int, np.integer, float, np.floating)):
-                predicted_log_l = float(pred) if predicted_score is None else None
-                predicted_class = None
-            else:
-                predicted_class = str(pred)
-        except Exception as e:
-            note_parts.append(f"Model failed ({e})")
+            used_model = False
 
-    # Fallback physics for luminosity
+            # Probabilities (if classifier supports it)
+            if hasattr(model, "predict_proba"):
+                proba = model.predict_proba(X)
+                try:
+                    predicted_score = float(proba[0, 1])  # binary
+                except Exception:
+                    predicted_score = float(proba[0].max())  # multi-class
+                used_model = True
+
+            pred = model.predict(X)[0]
+            used_model = True
+
+            # ---- CLASSIFICATION HANDLING ----
+            if hasattr(model, "classes_"):
+                classes = getattr(model, "classes_")
+
+                if isinstance(pred, (str, np.str_)):
+                    predicted_class = str(pred)
+                elif isinstance(pred, (int, np.integer)):
+                    idx = int(pred)
+                    if 0 <= idx < len(classes):
+                        predicted_class = str(classes[idx])
+                    else:
+                        if "proba" in locals():
+                            predicted_class = str(classes[int(proba[0].argmax())])
+                        else:
+                            predicted_class = f"class_{idx}"
+                else:
+                    predicted_class = str(pred)
+
+            else:
+                # Regressor or unlabeled output → treat numeric as luminosity
+                if isinstance(pred, (int, np.integer, float, np.floating)):
+                    predicted_log_l = float(pred)
+                else:
+                    predicted_class = str(pred)
+
+            if used_model:
+                notes.append("Used trained model")
+
+        except Exception as e:
+            notes.append(f"Model failed: {e}")
+
+    # --- physics fallback for luminosity (Stefan–Boltzmann, relative to Sun) ---
     if predicted_log_l is None:
         T_SUN = 5778.0
-        lum_phys = (req.radius ** 2) * ((req.temperature / T_SUN) ** 4)
-        predicted_log_l = float(round(lum_phys, 3))
-        note_parts.append("Physics luminosity fallback")
+        lum_rel = (req.radius ** 2) * ((req.temperature / T_SUN) ** 4)
+        predicted_log_l = float(round(lum_rel, 3))
+        notes.append("Physics luminosity fallback")
 
-    # Fallback spectral class by temperature
+    # --- heuristic spectral class fallback (by temperature) ---
     if predicted_class is None:
-        if req.temperature > 10000:
-            predicted_class = "Blue Giant"
-        elif req.temperature > 7500:
-            predicted_class = "White Star"
-        elif req.temperature > 5500:
-            predicted_class = "Yellow Dwarf"
-        elif req.temperature > 3500:
-            predicted_class = "Orange Dwarf"
+        t = req.temperature
+        if t > 30000:
+            predicted_class = "O-type (hot, blue)"
+        elif t > 10000:
+            predicted_class = "B/A-type (blue-white)"
+        elif t > 7500:
+            predicted_class = "F-type (white)"
+        elif t > 6000:
+            predicted_class = "G-type (yellow)"
+        elif t > 5200:
+            predicted_class = "K-type (orange)"
         else:
-            predicted_class = "Red Dwarf"
-        note_parts.append("Heuristic class fallback")
+            predicted_class = "M-type (red)"
+        notes.append("Heuristic class fallback")
 
-    note = " | ".join(note_parts) if note_parts else "Model OK"
+    # let caller know if we padded
+    if expected_dim > 3 and not req.extras:
+        notes.append(f"Padded {expected_dim - 3} missing feature(s) (using scaler means)")
 
     return {
         "predicted_star_type": predicted_class,
         "estimated_log_luminosity": predicted_log_l,
         "model_score": (round(predicted_score, 4) if predicted_score is not None else None),
-        "note": note
+        "note": " | ".join(notes) if notes else "Model OK",
     }
-
 
 # -------------------------- UI schema metadata -----------------------------
 @router.get("/schema")
@@ -138,8 +228,6 @@ def stars_schema():
 # -------------------------- CSV table preview ------------------------------
 @router.get("/table")
 def stars_table():
-    """
-    Return a preview of the stars dataset.
-    Reads from repo root /data/stars/stars.csv
-    """
+    """Preview of the stars dataset (repo /data/stars/stars.csv)."""
     return read_table_preview(["stars", "stars.csv"])
+
